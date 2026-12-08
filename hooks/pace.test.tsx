@@ -305,7 +305,7 @@ test('a failed app usage call at start does not stop later refreshes from using 
   await band.unmount()
 })
 
-test('a limit survives its reset and an unavailable app answer, which is reported', async ($, on) => {
+test('a limit survives its reset and app answers that stay unavailable are reported by age', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   on('command.register', () => ({ value: { command: 'usage-pace' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -347,11 +347,86 @@ test('a limit survives its reset and an unavailable app answer, which is reporte
   expect((await band.find({ type: 'Text', text: /Fable/ }))?.text).toBe('Weekly · Fable')
 
   // Two minutes on: the 5-hour window has reset, the engine no longer lists it, the app has no reading.
+  // The kept rows are still recent, so nothing is reported yet.
   await clock.advance(120_000)
   expect((await band.find({ type: 'Text', text: /5-hour/ }))?.text).toBe('5-hour limit')
   expect((await band.find({ type: 'Text', text: /Fable/ }))?.text).toBe('Weekly · Fable')
-  expect((await band.find({ type: 'Text', text: /unavailable/ }))?.text).toBe(
-    'Per-model limits unavailable: the app reports plan limits unavailable: could not be read now',
+  expect(await band.find({ type: 'Text', text: /Per-model/ })).toBeUndefined()
+
+  await clock.advance(60_000)
+  expect((await band.find({ type: 'Text', text: /Fable/ }))?.text).toBe('Weekly · Fable')
+  expect((await band.find({ type: 'Text', text: /Per-model/ }))?.text).toBe('Per-model limits last read 3m ago')
+  await band.unmount()
+})
+
+const OK_BODY = {
+  isError: false,
+  content: [
+    {
+      type: 'text',
+      text: JSON.stringify({
+        plan: {
+          status: 'ok',
+          plan: 'Max',
+          windows: [{ label: 'Weekly · Fable', percentUsed: 52, resetsAt: new Date(NOW + 30 * HOUR).toISOString() }],
+        },
+      }),
+    },
+  ],
+}
+
+test('a session with no app helper says why once warm-up ends', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  on('command.register', () => ({ value: { command: 'usage-pace' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('mcp.call', () => ({ value: { isError: true, content: [{ type: 'text', text: 'no such server' }] } }))
+  on('session.usage', () => ({
+    value: {
+      startedAt: NOW,
+      context: { window: 1 },
+      rateLimits: [{ kind: 'five_hour', percentUsed: 22, resetsAt: new Date(NOW + HOUR).toISOString() }],
+    },
+  }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const chip = await $.ui.mount({ ...CHIP, surface: 'desktop' })
+  await chip.press({ key: 'usage-pace-chip' })
+  await chip.unmount()
+
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await band.find({ type: 'Text', text: /Per-model/ })).toBeUndefined()
+
+  // The band redraws on a new reading, so the notice comes with the first refresh after warm-up.
+  await clock.advance(60_000)
+  expect((await band.find({ type: 'Text', text: /Per-model/ }))?.text).toBe(
+    'Per-model limits unavailable: no such server',
   )
   await band.unmount()
+})
+
+test('refreshes that overlap share one app read', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  on('command.register', () => ({ value: { command: 'usage-pace' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1 }, rateLimits: [] } }))
+  let calls = 0
+  let release: (() => void) | undefined
+  on('mcp.call', async () => {
+    calls += 1
+    if (calls === 2) await new Promise<void>(resolve => (release = resolve))
+    return { value: OK_BODY }
+  })
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  expect(calls).toBe(1)
+
+  // The 5-second retry starts a read that hangs; the 15- and 30-second retries arrive while it runs.
+  await clock.advance(5_000)
+  expect(calls).toBe(2)
+  await clock.advance(25_000)
+  expect(calls).toBe(2)
+
+  release?.()
+  await clock.advance(30_000)
+  expect(calls).toBe(3)
 })

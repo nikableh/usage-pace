@@ -24,6 +24,7 @@ const TONE_COLOR: Record<Exclude<Tone, 'muted'>, 'success' | 'warning' | 'error'
 
 let timer: Timer | undefined
 let startedAt = 0
+let inflight: Promise<void> | undefined
 
 // Both sources are read on every refresh and merged, the app's reading winning for a limit
 // both name: the app alone knows the per-model limits, but its helper is not connected for the
@@ -50,17 +51,29 @@ const loadEngine = async ($: EngineInterface): Promise<PaceWindow[]> => {
   }
 }
 
-const refresh = async ($: EngineInterface) => {
+const readUsage = async ($: EngineInterface) => {
   const [app, engine] = await Promise.all([loadApp($), loadEngine($)])
   const now = await $.clock.now()
   const fresh = 'error' in app ? engine : [...engine, ...app.windows]
-  await update($, snapshot, last => ({
-    windows: mergeWindows(last.windows, fresh, now),
-    ...('error' in app ? { appError: app.error } : {}),
-    ...(!('error' in app) && app.plan ? { plan: app.plan } : last.plan ? { plan: last.plan } : {}),
-    at: now,
-  }))
+  await update($, snapshot, last => {
+    const plan = 'error' in app ? last.plan : (app.plan ?? last.plan)
+    const appAt = 'error' in app ? last.appAt : now
+    return {
+      windows: mergeWindows(last.windows, fresh, now),
+      ...(plan ? { plan } : {}),
+      ...(appAt === undefined ? {} : { appAt }),
+      ...('error' in app ? { appError: app.error } : {}),
+      at: now,
+    }
+  })
 }
+
+// The app answers "unavailable" to reads that overlap, and the timer, the early retries, every
+// measure and the command can all fire together, so callers share the read already running.
+const refresh = ($: EngineInterface): Promise<void> =>
+  (inflight ??= readUsage($).finally(() => {
+    inflight = undefined
+  }))
 
 export const register: Register = (on, options) => {
   const label = typeof options.label === 'string' && options.label.trim() !== '' ? options.label : DEFAULT_LABEL
@@ -112,9 +125,16 @@ export const register: Register = (on, options) => {
     if (e.props.hasSurvey || !(await read($, isOpen))) return next(e)
 
     const { Box, Button, Text } = $.ui.resolve(e)
-    const { windows, plan, at, appError } = await read($, snapshot)
+    const { windows, plan, at, appAt, appError } = await read($, snapshot)
     const now = await $.clock.now()
     const isWarming = now - startedAt < WARMUP_MS
+    // One failed read leaves the kept rows correct, so the notice waits until they are actually old.
+    const appNotice =
+      isWarming || (appAt !== undefined && now - appAt < STALE_MS)
+        ? undefined
+        : appAt === undefined
+          ? `Per-model limits unavailable: ${appError ?? 'no reading yet'}`
+          : `Per-model limits last read ${formatDuration(now - appAt)} ago`
     const columns = e.props.bodyColumns
 
     const barOf = (percentUsed: number, expected: number | undefined) => {
@@ -191,10 +211,10 @@ export const register: Register = (on, options) => {
             </Box>
           )
         })}
-        {appError && !isWarming && (
+        {appNotice && (
           <Box paddingX="lg">
             <Text size="caption" dimColor wrap="truncate-end">
-              Per-model limits unavailable: {appError}
+              {appNotice}
             </Text>
           </Box>
         )}

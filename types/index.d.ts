@@ -10,6 +10,7 @@ export type Snapshot = {
   windows: PaceWindow[]
   plan?: string
   at?: number
+  appAt?: number
   appError?: string
 }
 
